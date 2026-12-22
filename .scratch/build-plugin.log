@@ -1,0 +1,11 @@
+npm warn Unknown project config "link-workspace-packages". This will stop working in the next major version of npm. See `npm help npmrc` for supported config options.
+
+> @md-code/eslint-plugin@0.0.1 build
+> npm run clean && tsc -p tsconfig.json
+
+npm warn Unknown env config "link-workspace-packages". This will stop working in the next major version of npm. See `npm help npmrc` for supported config options.
+npm warn Unknown project config "link-workspace-packages". This will stop working in the next major version of npm. See `npm help npmrc` for supported config options.
+
+> @md-code/eslint-plugin@0.0.1 clean
+> node -e "require('fs').rmSync('dist',{recursive:true,force:true})"
+
