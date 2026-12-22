@@ -6,23 +6,25 @@
 //
 // Domain-blind: no product name, no lists in code.
 // The base domain part of the run (root, cache paths, budgets, pool numbers)
-// comes from `context`/`context.settings` without defaults (§1.4: domain options
-// belong to products); the storage and
-// paths registries are wired directly. The only thing the session cannot invent
-// is the tap and matcher specifiers: they arrive through `SagaRunInputs.pool`
-// (functions are not cloned across worker_threads, §2.3).
+// comes from `context`/`context.settings`: every numeric setting has a shared
+// default so a minimal config runs out of the box (§1.4: domain options belong
+// to products; a present but invalid value is still an error naming the key).
+// The storage and paths registries are wired directly. The tap and matcher
+// specifiers arrive through `SagaRunInputs.pool` when worker phases are used
+// (functions are not cloned across worker_threads, §2.3); the public
+// `createSagaRule` path never needs them — it normalizes in-process.
 
-import { readFileSync, readdirSync, statSync } from "node:fs";
+import { existsSync, readFileSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
-import { dirname, extname, isAbsolute, relative, resolve, sep } from "node:path";
+import { dirname, extname, resolve } from "node:path";
 
+import { ConfigArray } from "@eslint/config-array";
 import { partitionTopologicalBatches } from "@md-code/utils/algos";
 import { decodeBlobZstd, withDerivedPostings } from "@md-code/utils/csr";
 import type { EdgeCsrView, PostingCsrView } from "@md-code/utils/csr";
 import type { Json } from "@md-code/utils/chain";
 import { blake2b64, hashNormalizeLayers } from "@md-code/utils/hash/layer-hash";
 import type { NormalizeLayerPayload } from "@md-code/utils/hash/layer-hash";
-import { pathGlobMatches } from "@md-code/utils/normalize/glob-match";
 import { scanImports } from "@md-code/utils/fs/imports";
 import { walk } from "@md-code/utils/fs";
 
@@ -114,9 +116,12 @@ export const planNamespaceInvalidation = (
 };
 
 /**
- * Pool run parameters: jobs, chunks and numbers — all come from the config.
- * Everything is optional: without specifiers the pool does not run phases L1–L4, and
- * `runInMatchWorkers` builds its Phase 2 job per call (§2.3).
+ * Pool run parameters: jobs, chunks and numbers — all come from the config and
+ * the pool numbers have defaults (§2.3). EVERYTHING here is optional: without
+ * the specifiers the pool phases L1–L4 do not run at all — the public
+ * `createSagaRule` path normalizes in-process with the active taps and
+ * `runInMatchWorkers` builds its Phase 2 job per call. The session therefore
+ * does NOT require pool jobs to work (§1.4: domain options belong to products).
  */
 export interface PoolInputs {
 	/** Phase 1 jobs (normalize) — tap specifiers, paths, configs. */
@@ -130,11 +135,14 @@ export interface PoolInputs {
 }
 
 /**
- * What the run takes from outside beyond `context`. Cache paths, root, budgets and
- * pool numbers are derived from `context`/`context.settings` (§2.1, §2.3, no defaults:
- * a missing key — an error naming it); `inputs` overrides them individually. The tap/
- * matcher specifiers CANNOT be derived (functions are not cloned across the
- * worker_threads boundary, §2.3) — they arrive only here.
+ * What the run takes from outside beyond `context`. Cache paths, root, budgets
+ * and pool numbers are derived from `context`/`context.settings` (§2.1, §2.3):
+ * every numeric setting has a shared default (see `resolveRunInputs`), so a
+ * minimal config runs out of the box, and a present non-finite value is a
+ * clear error naming the key; `inputs` overrides them individually. The tap
+ * and matcher specifiers CANNOT be derived (functions are not cloned across
+ * worker_threads, §2.3) — they arrive only here, and the pool phases run only
+ * when they are supplied.
  */
 export interface SagaRunInputs {
 	/** Repository root (defaults to `context.cwd`). */
@@ -143,7 +151,7 @@ export interface SagaRunInputs {
 	readonly dbPath?: string;
 	/** Path to `index.csr.bin` (§2.1): same cache dir, snapshot of tables 7–9. */
 	readonly csrBinPath?: string;
-	/** SQLite budgets (§2.1): mmap and cache_size. From the `memory.budgetMb` setting (no defaults). */
+	/** SQLite budgets (§2.1): mmap and cache_size. From `memory.budgetMb` (default 512). */
 	readonly budget?: { readonly mmapBytes: number; readonly cacheSizeKib: number };
 	/**
 	 * Cold-run scan scope (§2.3, step 1: "input is dirtyFileIds,
@@ -152,7 +160,8 @@ export interface SagaRunInputs {
 	 * Optional: derived from `context.cwd` when absent.
 	 */
 	readonly scan?: ScanScope;
-	/** Run pool (§2.3): normalize jobs, match jobs, chunks, numbers. */
+	/** Run pool (§2.3): normalize jobs, match jobs, chunks, numbers. Optional —
+	 * the public rule normalizes in-process and needs no pool jobs. */
 	readonly pool?: PoolInputs;
 }
 
@@ -167,33 +176,26 @@ export interface ScanScope {
 	readonly root: string;
 	/** Absolute path of the flat config on disk, or `null` when none is found. */
 	readonly configFile: string | null;
+	/** Absolute directories joined to the scan — canonical folder options that
+	 * point outside the lint root. Absent — the scan stays on the root alone. */
+	readonly extraRoots?: readonly string[];
 }
 
 /** Slice a value as a record (or `null`): read `context.settings` without guessing. */
 const asRecord = (value: unknown): Record<string, unknown> | null =>
 	typeof value === "object" && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
 
-/** A number from a setting if it is finite (otherwise `undefined`). */
-const numberSetting = (value: unknown): number | undefined =>
-	typeof value === "number" && Number.isFinite(value) ? value : undefined;
-
-/** One flat-config object after flattening, narrowed to the properties the scan reads. */
-interface FlatConfigEntry {
-	/** Directory the entry's patterns are relative to (its `basePath`, else the config folder). */
-	readonly baseDir: string;
-	/** The entry's `files` patterns; a nested list is an AND of its patterns. */
-	readonly files: readonly (string | readonly string[])[];
-	/** The entry's `ignores` patterns. */
-	readonly ignores: readonly string[];
-	/** A global ignore entry: `ignores` only (plus meta fields), no `files`. */
-	readonly globalOnly: boolean;
-}
-
-/** Flat-config meta fields that do not make an `ignores`-only entry a normal config. */
-const FLAT_META_KEYS: readonly string[] = ["name", "basePath"];
-
-/** A glob that selects files by a fixed suffix, unlike the universal `**` catch-all. */
-const UNIVERSAL_GLOB = /^\*$|^!|\/\*{1,2}$/u;
+/**
+ * A settings number: `defaultValue` when the key is missing or nullish, the
+ * value itself when it is present and finite; a present non-finite value — an
+ * explicit error naming the key. The defaults keep a minimal consumer config
+ * working out of the box.
+ */
+const numberSetting = (value: unknown, key: string, defaultValue: number): number => {
+	if (value === undefined || value === null) return defaultValue;
+	if (typeof value === "number" && Number.isFinite(value)) return value;
+	throw new Error(`context.settings["${key}"] must be a finite number`);
+};
 
 /** Read the config module ESLint loaded; an ESM default export is unwrapped. */
 const loadConfigModule = (configFile: string): unknown => {
@@ -216,31 +218,24 @@ const flattenConfig = (value: unknown, out: Record<string, unknown>[]): void => 
 	if (record !== null) out.push(record);
 };
 
-/** The string patterns of one `ignores` field (non-strings are skipped). */
-const stringPatternsOf = (value: unknown): readonly string[] =>
-	Array.isArray(value) ? value.filter((item): item is string => typeof item === "string") : [];
-
-/** Normalize one `files` field: strings and arrays of strings (AND) stay as written. */
-const filePatternsOf = (value: unknown): readonly (string | readonly string[])[] => {
-	const out: (string | readonly string[])[] = [];
-	const add = (item: unknown): void => {
-		if (typeof item === "string") out.push(item);
-		else if (Array.isArray(item)) {
-			const patterns = stringPatternsOf(item);
-			if (patterns.length === item.length && patterns.length > 0) out.push(patterns);
-		}
-	};
-	if (Array.isArray(value)) for (const item of value) add(item);
-	else add(value);
-
-	return out;
-};
+/** One config object simplified to what ConfigArray's base schema accepts:
+ * `files`, `ignores` and `basePath` — every other key (`plugins`, `rules`,
+ * `languageOptions`, …) is dropped entirely so the base schema does not reject it. */
+interface SimplifiedConfig {
+	readonly files?: unknown;
+	readonly ignores?: unknown;
+	readonly basePath?: string;
+}
 
 /**
- * The entries of one flat config file, or `null` when the file cannot be loaded
- * so the caller falls back to the file ESLint is visiting.
+ * The flat config file parsed by ESLint's own `ConfigArray`
+ * (`@eslint/config-array`) — brace globs, nested `files` AND-lists, global
+ * ignores and `basePath` semantics are ESLint's, not a copy of them. Only
+ * entries with `files` or `ignores` survive, each simplified so the base schema
+ * accepts it. `null` when the file cannot be loaded or normalized, so the
+ * caller falls back to the extension filter.
  */
-const flatEntriesOf = (configFile: string): readonly FlatConfigEntry[] | null => {
+const configArrayOf = (configFile: string): ConfigArray | null => {
 	let loaded: unknown;
 	try {
 		loaded = loadConfigModule(configFile);
@@ -249,126 +244,93 @@ const flatEntriesOf = (configFile: string): readonly FlatConfigEntry[] | null =>
 	}
 	const records: Record<string, unknown>[] = [];
 	flattenConfig(loaded, records);
-	const configDir = dirname(configFile);
-	const entries: FlatConfigEntry[] = [];
+	const simplified: SimplifiedConfig[] = [];
 	for (const record of records) {
-		const ignores = stringPatternsOf(record["ignores"]);
-		const files = filePatternsOf(record["files"]);
-		if (files.length === 0 && ignores.length === 0) continue;
+		const files = record["files"];
+		const ignores = record["ignores"];
+		if (files === undefined && ignores === undefined) continue;
 		const basePath = record["basePath"];
-		const otherKeys = Object.keys(record).filter((key) => key !== "ignores" && !FLAT_META_KEYS.includes(key));
-		entries.push({
-			baseDir: typeof basePath === "string" ? resolve(basePath) : configDir,
-			files,
-			ignores,
-			globalOnly: files.length === 0 && ignores.length > 0 && otherKeys.length === 0,
-		});
+		const entry: { files?: unknown; ignores?: unknown; basePath?: string } = {};
+		if (files !== undefined) entry.files = files;
+		if (ignores !== undefined) entry.ignores = ignores;
+		if (typeof basePath === "string") entry.basePath = basePath;
+		simplified.push(entry);
 	}
+	if (simplified.length === 0) return null;
 
-	return entries;
-};
-
-/** The POSIX path of `absPath` relative to `baseDir`, or `null` outside it. */
-const relativePosix = (baseDir: string, absPath: string): string | null => {
-	const rel = relative(baseDir, absPath).split(sep).join("/");
-	if (rel === "" || rel === ".." || rel.startsWith("../") || isAbsolute(rel)) return null;
-
-	return rel;
-};
-
-/** Every folder prefix of a POSIX path, so a folder pattern also covers files inside it. */
-const pathChain = (relPath: string): readonly string[] => {
-	const parts = relPath.split("/").filter((part) => part !== "");
-	const chain: string[] = [];
-	for (let index = 1; index <= parts.length; index += 1) chain.push(parts.slice(0, index).join("/"));
-
-	return chain;
-};
-
-/** One pattern against one path; a trailing slash names the folder itself. */
-const globHit = (pattern: string, relPath: string): boolean =>
-	pathGlobMatches(pattern, relPath) || (pattern.endsWith("/") && pathGlobMatches(pattern.slice(0, -1), relPath));
-
-/** Do the ordered patterns ignore the path? `!pattern` lifts a previous match. */
-const ignoredByPatterns = (patterns: readonly string[], relPath: string): boolean => {
-	const chain = pathChain(relPath);
-	let ignored = false;
-	for (const pattern of patterns) {
-		const negated = pattern.startsWith("!");
-		const bare = negated ? pattern.slice(1) : pattern;
-		if (!chain.some((item) => globHit(bare, item))) continue;
-		ignored = !negated;
+	try {
+		const array = new ConfigArray(simplified, { basePath: dirname(configFile) });
+		// normalizeSync resolves basePath, flatten embedded arrays and executes
+		// config functions; `isDirectoryIgnored` requires a normalized array.
+		array.normalizeSync();
+		return array;
+	} catch {
+		return null;
 	}
-
-	return ignored;
-};
-
-/** Is the path excluded by an `ignores`-only config object (with its own base path)? */
-const globallyIgnored = (entries: readonly FlatConfigEntry[], absPath: string): boolean => {
-	for (const entry of entries) {
-		if (!entry.globalOnly) continue;
-		const rel = relativePosix(entry.baseDir, absPath);
-		if (rel === null) continue;
-		if (ignoredByPatterns(entry.ignores, rel)) return true;
-	}
-
-	return false;
-};
-
-/** Does one config entry's `files` select the path (with its own `ignores` applied)? */
-const entrySelects = (entry: FlatConfigEntry, absPath: string): boolean => {
-	if (entry.globalOnly || entry.files.length === 0) return false;
-	const rel = relativePosix(entry.baseDir, absPath);
-	if (rel === null) return false;
-	const hit = (pattern: string): boolean => globHit(pattern, rel);
-	const selected = entry.files.some((item) => {
-		if (typeof item === "string") return !UNIVERSAL_GLOB.test(item) && hit(item);
-
-		// An AND list counts as configured only when it names a non-universal pattern.
-		return item.some((pattern) => !UNIVERSAL_GLOB.test(pattern)) && item.every(hit);
-	});
-	if (!selected) return false;
-
-	return entry.ignores.length === 0 || !ignoredByPatterns(entry.ignores, rel);
 };
 
 /**
- * The files ESLint lints in this run: `scope.root` is walked once without any
- * list of the core's own, filtered by the flat config's `files` and global
- * `ignores` — ESLint's standard properties (§1.4). When no flat config is on
- * disk, the extension of the file ESLint is visiting is the only filter.
+ * The files ESLint lints in this run: `scope.root` is walked once, and the
+ * selection is ESLint's OWN `ConfigArray` (`@eslint/config-array`) — its
+ * `files` globs (including braces), global `ignores` and `basePath` semantics,
+ * not a re-implementation (§1.4). When no flat config on disk has `files`
+ * patterns, the extension of the file ESLint is visiting is the only filter.
  */
 const lintedFilesOf = (scope: ScanScope, visitedFile: string): readonly string[] => {
-	const entries = scope.configFile === null ? null : flatEntriesOf(scope.configFile);
+	const array = scope.configFile === null ? null : configArrayOf(scope.configFile);
 	const selected: string[] = [];
-	if (entries !== null && entries.some((entry) => entry.files.length > 0)) {
-		const skipDir = (dir: string): boolean => globallyIgnored(entries, dir);
+	if (array !== null && array.files.length > 0) {
+		const skipDir = (dir: string): boolean => array.isDirectoryIgnored(dir);
 		for (const file of walk(scope.root, { skipDir })) {
-			if (globallyIgnored(entries, file)) continue;
-			if (entries.some((entry) => entrySelects(entry, file))) selected.push(file);
+			if (array.getConfigStatus(file) === "matched") selected.push(file);
 		}
-
-		return selected;
+	} else {
+		const suffix = extname(visitedFile).toLowerCase();
+		for (const file of walk(scope.root)) {
+			if (suffix === "" || file.toLowerCase().endsWith(suffix)) selected.push(file);
+		}
 	}
+
+	// Canonical folder options that point outside the lint root join the scan as
+	// extra roots: their files follow the root's, de-duplicated by absolute path.
+	const extraRoots = scope.extraRoots ?? [];
+	if (extraRoots.length === 0) return selected;
 	const suffix = extname(visitedFile).toLowerCase();
-	for (const file of walk(scope.root)) {
-		if (suffix === "" || file.toLowerCase().endsWith(suffix)) selected.push(file);
+	const seen = new Set(selected);
+	for (const extraRoot of extraRoots) {
+		for (const file of walk(extraRoot, suffix === "" ? { ignoreDirs: ["node_modules", ".git"] } : { exts: [suffix], ignoreDirs: ["node_modules", ".git"] })) {
+			if (!seen.has(file)) {
+				seen.add(file);
+				selected.push(file);
+			}
+		}
 	}
 
 	return selected;
 };
 
-/** The flat config in the cwd ESLint resolves by default: the `eslint.config.*` file. */
-const defaultConfigFileOf = (cwd: string): string | null => {
-	let names: string[];
-	try {
-		names = readdirSync(cwd).filter((name) => name.startsWith("eslint.config.")).sort();
-	} catch {
-		return null;
-	}
-	const first = names[0];
+/** ESLint's default config file names, in the order ESLint itself probes them. */
+const DEFAULT_CONFIG_FILE_NAMES: readonly string[] = [
+	"eslint.config.js",
+	"eslint.config.mjs",
+	"eslint.config.cjs",
+	"eslint.config.ts",
+	"eslint.config.mts",
+	"eslint.config.cts",
+];
 
-	return first === undefined ? null : resolve(cwd, first);
+/** The flat config ESLint resolves by default: searched upward from `cwd`. */
+const defaultConfigFileOf = (cwd: string): string | null => {
+	let dir = resolve(cwd);
+	for (;;) {
+		for (const name of DEFAULT_CONFIG_FILE_NAMES) {
+			const candidate = resolve(dir, name);
+			if (existsSync(candidate)) return candidate;
+		}
+		const parent = dirname(dir);
+		if (parent === dir) return null;
+		dir = parent;
+	}
 };
 
 /**
@@ -378,34 +340,20 @@ const defaultConfigFileOf = (cwd: string): string | null => {
  * file is the `eslint.config.*` fallback in the cwd; its `files` / global
  * `ignores` do the selection.
  */
-const scanScopeOf = (rootRealPosix: string): ScanScope => ({
+const scanScopeOf = (rootRealPosix: string, extraRoots: readonly string[] = []): ScanScope => ({
 	root: rootRealPosix,
 	configFile: defaultConfigFileOf(rootRealPosix),
+	extraRoots,
 });
-
-/**
- * Required setting number: the value is taken only from `context.settings`,
- * the core does NOT substitute defaults (§1.4: "domain options belong to products").
- * No key or a non-finite value — an explicit error naming the key.
- */
-const requiredNumberSetting = (value: unknown, key: string): number => {
-	const parsed = numberSetting(value);
-	if (parsed === undefined) {
-		throw new Error(
-			`context.settings["${key}"] is not set or is not a finite number — domain options come from product settings without defaults (§1.4)`,
-		);
-	}
-
-	return parsed;
-};
 
 /** Everything the run takes from outside: cache paths, budgets, pool — already resolved. */
 interface ResolvedRunInputs {
 	readonly rootDir: string;
 	readonly dbPath: string;
 	readonly csrBinPath: string;
-	/** Destination of the atomic HTML report (plugin option `reportHtmlPath`). */
-	readonly reportHtmlPath: string;
+	/** Destination of the atomic HTML report (plugin option `reportHtmlPath`);
+	 * `null` when the report is not opted into — then NO report file is written. */
+	readonly reportHtmlPath: string | null;
 	readonly budget: { readonly mmapBytes: number; readonly cacheSizeKib: number };
 	readonly pool: {
 		readonly normalizeJobs: readonly NormalizeJob[];
@@ -418,10 +366,12 @@ interface ResolvedRunInputs {
 }
 
 /**
- * Destination of the HTML report: the plugin option `reportHtmlPath` (first rule
- * option, with `context.settings.reportHtmlPath` as the plugin-level fallback);
- * relative paths resolve against the repository root. Without the option the
- * default is `<cacheDir>/report.html` (`node_modules/.cache/md-code/report.html`).
+ * Destination of the HTML report: the opt-in `reportHtmlPath` — the first rule
+ * option, with `context.settings.reportHtmlPath` as the plugin-level fallback;
+ * a relative path resolves against the repository root. A non-empty string
+ * turns the report ON; `false`, `null`, `undefined` or an empty string turns it
+ * OFF (`null`). With no `reportHtmlPath` NO report file is written at all —
+ * the core has no default cache path.
  */
 const reportHtmlPathOf = (
 	context: {
@@ -429,29 +379,29 @@ const reportHtmlPathOf = (
 		readonly options?: readonly unknown[];
 	},
 	rootDir: string,
-	cacheDir: string,
-): string => {
+): string | null => {
 	const option = asRecord(context.options?.[0])?.["reportHtmlPath"];
 	const setting = asRecord(context.settings)?.["reportHtmlPath"];
-	const configured =
-		typeof option === "string" && option !== ""
-			? option
-			: typeof setting === "string" && setting !== ""
-				? setting
-				: null;
+	const configured = option !== undefined ? option : setting;
+	if (typeof configured !== "string") return null;
+	const value = configured.trim();
+	if (value === "") return null;
 
-	return configured === null ? `${cacheDir}/report.html` : resolve(rootDir, configured);
+	return resolve(rootDir, value);
 };
 
 /**
  * Assemble the run parameters. The base domain part — from `context` and
- * `context.settings`; a missing key — an explicit error naming it (§1.4:
- * the cache dir of §2.1 is fixed
+ * `context.settings`; the cache dir of §2.1 is fixed
  * (<root>/node_modules/.cache/md-code/), so the paths are derived from the root, not
  * given; the container budget decides mmap_size (§2.1: 64 MB at > 2 GB, else 0).
  * Pool numbers (`concurrency`/`memory`) and the batch count between Project reschedules
- * are settings, without defaults (§2.3). The tap and
- * matcher specifiers — from `inputs.pool`, otherwise the pool phases do not run (see below).
+ * are settings WITH shared defaults (`memory.budgetMb` 512, `memory.batchSize` 200,
+ * `concurrency.normalizeWorkers` 2, `concurrency.matchWorkers` 4,
+ * `concurrency.rescheduleEvery` 20), so a minimal consumer config runs out of the box;
+ * a present non-finite value is an error naming the key. The HTML report is
+ * opt-in (`reportHtmlPath`). Worker-pool specifiers are optional; the public
+ * rule normalizes in-process with the active taps when no pool jobs are given.
  */
 const resolveRunInputs = (
 	context: {
@@ -467,20 +417,20 @@ const resolveRunInputs = (
 	const memory = asRecord(settings["memory"]) ?? {};
 	const rootDir = inputs?.rootDir ?? context.cwd;
 	const cacheDir = `${rootDir}/node_modules/.cache/md-code`;
-	const budgetMb = requiredNumberSetting(memory["budgetMb"], "memory.budgetMb");
+	const budgetMb = numberSetting(memory["budgetMb"], "memory.budgetMb", 512);
 	const pool = inputs?.pool;
 	const poolOptions = pool?.poolOptions ?? {
-		normalizeWorkers: requiredNumberSetting(concurrency["normalizeWorkers"], "concurrency.normalizeWorkers"),
-		matchWorkers: requiredNumberSetting(concurrency["matchWorkers"], "concurrency.matchWorkers"),
-		batchSize: requiredNumberSetting(memory["batchSize"], "memory.batchSize"),
-		rescheduleEvery: requiredNumberSetting(concurrency["rescheduleEvery"], "concurrency.rescheduleEvery"),
+		normalizeWorkers: numberSetting(concurrency["normalizeWorkers"], "concurrency.normalizeWorkers", 2),
+		matchWorkers: numberSetting(concurrency["matchWorkers"], "concurrency.matchWorkers", 4),
+		batchSize: numberSetting(memory["batchSize"], "memory.batchSize", 200),
+		rescheduleEvery: numberSetting(concurrency["rescheduleEvery"], "concurrency.rescheduleEvery", 20),
 	};
 
 	return {
 		rootDir,
 		dbPath: inputs?.dbPath ?? `${cacheDir}/index.sqlite`,
 		csrBinPath: inputs?.csrBinPath ?? `${cacheDir}/index.csr.bin`,
-		reportHtmlPath: reportHtmlPathOf(context, rootDir, cacheDir),
+		reportHtmlPath: reportHtmlPathOf(context, rootDir),
 		budget: inputs?.budget ?? { mmapBytes: budgetMb > 2048 ? 67108864 : 0, cacheSizeKib: -64000 },
 		pool: {
 			normalizeJobs: pool?.normalizeJobs ?? [],
@@ -1114,11 +1064,11 @@ const edgesOfResult = (result: BatchResult, fileId: number): readonly BatchResul
  * create-saga-rule.ts block): `getOrRunSession(context, plugin)`. Everything that
  * can be derived from the context is derived: root — `context.cwd`, cache paths — §2.1
  * (<root>/node_modules/.cache/md-code/), registries — the existing storage and
- * paths layers, budgets and pool numbers — `context.settings` (a missing key — an error
- * naming it; the core does not substitute defaults).
- * The third parameter `inputs` is optional: it carries the tap and
- * matcher specifiers (functions are not cloned across the worker_threads boundary, §2.3) that
- * the session cannot invent; without it the pool phases L1–L4 do not run.
+ * paths layers, budgets and pool numbers — `context.settings` with shared
+ * defaults (a present non-finite value is an error naming the key).
+ * The third parameter `inputs` is optional: it carries explicit overrides and
+ * worker-pool specifiers when a caller supplies them; without it the public rule
+ * normalizes in-process with the active taps and matches through its workers.
  */
 export const getOrRunSession = <TOptions, TConfig>(
 	context: {
@@ -1186,13 +1136,15 @@ export const getOrRunSession = <TOptions, TConfig>(
 		const l1Hash = hashNormalizeLayers(activePayloads);
 		const l1Changed = prevL1 === null || prevL1 !== l1Hash;
 
-		// The project tsconfig — from loadTsconfigs (nearest upward), if there is one:
+		// The project tsconfig — from loadTsconfigs: the explicit `tsconfig` compiled
+		// config when given (resolved against the root), otherwise the nearest
+		// `tsconfig.json` upward:
 		// compilerOptions/paths give the resolver the resolution of relative specifiers
 		// (§1.3 "Extensions do not work separately": resolution is one function, config — tsconfig).
-		const tsconfigPaths = loadTsconfigs(resolved.rootDir);
+		const tsconfigPaths = loadTsconfigs(resolved.rootDir, compiled.tsconfig);
 		const canonicalizer = createPathCanonicalizer(resolved.rootDir, compiled.aliasMaps ?? [], tsconfigPaths);
 		const scan: ScanScope =
-			inputs?.scan !== undefined && typeof inputs.scan.root === "string" ? inputs.scan : scanScopeOf(canonicalizer.rootRealPosix);
+			inputs?.scan !== undefined && typeof inputs.scan.root === "string" ? inputs.scan : scanScopeOf(canonicalizer.rootRealPosix, compiled.scanRoots ?? []);
 
 		// The file table is read before the dirty scan: a cold run (no file row yet)
 		// must stay distinguishable after the scan creates the new rows.
@@ -1546,8 +1498,12 @@ export const getOrRunSession = <TOptions, TConfig>(
 
 		// Step 6, atomic HTML output: once per session run, after the commit; the
 		// core collects `{ namespace, htmlViewModule, payload }` per product and writes
-		// `{ products: [...] }` without looking inside any product payload.
-		writeRunHtmlReport(resolved.reportHtmlPath, plugin.namespace, plugin.htmlViewModule, output.htmlPayload);
+		// `{ products: [...] }` without looking inside any product payload. The report
+		// is opt-in: with no `reportHtmlPath` set (`resolved.reportHtmlPath === null`)
+		// NO report file is written at all.
+		if (resolved.reportHtmlPath !== null) {
+			writeRunHtmlReport(resolved.reportHtmlPath, plugin.namespace, plugin.htmlViewModule, output.htmlPayload);
+		}
 
 		const session: SagaSession = {
 			canonicalizer,

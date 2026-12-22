@@ -17,6 +17,14 @@ The shared, domain-blind shell of the md-code ESLint rules (§1.2 of the archite
 
 There is no base config here and there is no `config/` folder: the plugin is strictly within the ESLint v9 contract (`files`, `ignores`, `meta.schema`, `meta.defaultOptions`, `context.settings`), every domain option belongs to the products (§1.1). The old `config/` layer, `index/worker` and the progress pacing are gone.
 
+## The consumer contract
+
+- **Minimal config works out of the box.** The numeric settings all have shared defaults: `memory.budgetMb` 512, `memory.batchSize` 200, `concurrency.normalizeWorkers` 2, `concurrency.matchWorkers` 4, `concurrency.rescheduleEvery` 20. A missing/nullish key uses the default; a present non-finite value is an error naming the key.
+- **File scope is ESLint's own.** The scan resolves the flat config (`eslint.config.js/.mjs/.cjs/.ts/.mts/.cts`, in ESLint's probe order) through ESLint's `@eslint/config-array`: its `files` globs (including brace expansions), global `ignores` and `basePath` semantics — no homegrown matcher.
+- **The HTML report is opt-in.** It is written only when `reportHtmlPath` (first rule option or `context.settings.reportHtmlPath`) is a non-empty string; with no such option NO report file is written — there is no default cache path.
+- **The tsconfig is explicit or discovered.** `SagaRulePlugin.compileConfig` may return a `tsconfig` (path or list, resolved against the root); without it the nearest `tsconfig.json` upward is used.
+- **No pool jobs are required.** `inputs.pool` is optional: the public `createSagaRule` path normalizes in-process with the active taps and does not need worker specifiers.
+
 ## The report
 
 - `report/cli` says WHERE and WHICH message: a session diagnostic (`DiagnosticReportItem`) is reported through `context.report` at its line and column; `endLine`/`endColumn` absent means the end is its start. Nothing else in the package writes to the console/ESLint, and there is no progress pacing from any base config — the base config does not exist.
