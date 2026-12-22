@@ -5,7 +5,7 @@ All notable changes to `@md-code/eslint-plugin` are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.0.2] - 2026-12-22
 
 ### Removed
 
@@ -17,6 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Standalone npm package from `DrBoria/eslint-plugin`; `@md-code/utils` `^0.0.5`.
 - `report/` переписан по §1.2: `report/cli` — единый CLI-вывод через
   `context.report` (`emitCliDiagnostics`); `report/html` — атомарный
   HTML-вывод `SagaOutput.htmlPayload` (временный файл + `rename`);
