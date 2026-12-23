@@ -949,6 +949,18 @@ const writeBatch = (
 	keyById: ReadonlyMap<number, string>,
 	result: BatchResult,
 ): void => {
+	// Both drafts and file updates are indexed by file id BEFORE the loop: for
+	// each file of a batch the scan over all drafts / updates of the batch was
+	// otherwise O(batch × batch) — a whole-batch rescan per file.
+	const edgesBySourceFile = new Map<number, BatchResult["edges"][number][]>();
+	for (const edge of result.edges) {
+		const list = edgesBySourceFile.get(edge.srcFileId);
+		if (list === undefined) edgesBySourceFile.set(edge.srcFileId, [edge]);
+		else list.push(edge);
+	}
+	const updatesByFileId = new Map<number, BatchResult["fileUpdates"][number]>();
+	for (const fileUpdate of result.fileUpdates) updatesByFileId.set(fileUpdate.fileId, fileUpdate);
+
 	withTransaction(db, () => {
 		for (const fileId of batchFileIds) {
 			const key = keyById.get(fileId);
@@ -956,7 +968,7 @@ const writeBatch = (
 			const osPath = canonicalizer.toOsPath(key);
 			const stat = statSync(osPath);
 			const text = readFileSync(osPath, "utf8");
-			const fileUpdate = result.fileUpdates.find((update) => update.fileId === fileId);
+			const fileUpdate = updatesByFileId.get(fileId);
 			// exported_api_hash and dts_stub — from `runSinglePassBatch` (L0b). In their
 			// absence (the file did not emit declarations) we write the 0-hash and null-stub:
 			// this is the honest "no export" value, not a temporary replacement.
@@ -997,7 +1009,7 @@ const writeBatch = (
 			// named by a `record_id` (§4.3: one edge for all four products, no namespace). The
 			// same file's edges are written no matter how many products ran on it: the run above
 			// did not create them, and there is nothing per product here.
-			for (const edge of edgesOfResult(result, fileId)) {
+			for (const edge of edgesBySourceFile.get(fileId) ?? []) {
 				upsertEdge(db, {
 					src_file_id: edge.srcFileId,
 					// The record of the SAME piece (same `file_id` + `local_key`) in ANY namespace;
@@ -1033,10 +1045,6 @@ const dstFileIdOf = (db: ReturnType<typeof openSqliteStore>, canonicalizer: Path
 
 	return target === null ? null : target.file_id;
 };
-
-/** The relations of ONE file of a batch result: the drafts whose source is that file. */
-const edgesOfResult = (result: BatchResult, fileId: number): readonly BatchResult["edges"][number][] =>
-	result.edges.filter((edge) => edge.srcFileId === fileId);
 
 /**
  * Run session (§1.4, six steps) for one namespace:
@@ -1354,10 +1362,13 @@ export const getOrRunSession = <TOptions, TConfig>(
 		const childrenByParent = new Map<number, { readonly recordId: number; readonly meta: RecordMeta }[]>();
 		for (const [recordId, meta] of recordMetaByRecord) {
 			if (meta.parentRecordId === null) continue;
-			const list = childrenByParent.get(recordId) ?? [];
+			// Grouped under the PARENT the record nests inside: the key is
+			// `meta.parentRecordId`, the value entry keeps the child's own id.
+			const list = childrenByParent.get(meta.parentRecordId) ?? [];
 			list.push({ recordId, meta });
-			childrenByParent.set(recordId, list);
-		}		let currentPostings: PostingCsrView = streamPostings;
+			childrenByParent.set(meta.parentRecordId, list);
+		}
+		let currentPostings: PostingCsrView = streamPostings;
 		const indexedFileCount = (db.prepare("SELECT COUNT(*) AS c FROM files").get() as { c: number }).c;
 		const stream: SagaStreamContext<TConfig> = {
 			namespace: plugin.namespace,

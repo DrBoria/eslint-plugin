@@ -5,6 +5,21 @@ All notable changes to `@md-code/eslint-plugin` are documented here.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.0] - 2026-12-23
+
+### Fixed
+
+- The runner pins every declaration to its own occurrence (`lineStart`) when calling
+  the entity/function codecs, so two same-named declarations in one file no longer
+  normalize to the first one.
+- `childrenByParent` groups children under `meta.parentRecordId` (was keyed by the
+  child id), so `childRecords(parentId)` finds its children.
+
+### Changed
+
+- Map/array hot loops in the session, index runner and normalize worker were fused
+  or indexed once (edge/update maps, call-target grouping, reverse id map).
+
 ## [0.0.4] - 2026-12-22
 
 ### Fixed

@@ -294,7 +294,11 @@ const normalizeFile = (sourceFile: SourceFile, fileKey: string, markupResolution
 		const pieceRelations: Relation[] = [];
 
 		if (sourceKind === "function") {
-			const normalized = tsFunctionToCanonicalIr(fullText, fileKey, declaration.name);
+			// Same occurrence rule as the entity path: the pin selects THIS declared
+			// occurrence, never the first name match.
+			const normalized = tsFunctionToCanonicalIr(fullText, fileKey, declaration.name, {
+				lineStart: declaration.lineStart - 1,
+			});
 			if (normalized.canonical !== null) {
 				pieceRelations.push(...normalized.relations);
                         const attached = attachMarkupAndTailwind(
@@ -309,7 +313,15 @@ const normalizeFile = (sourceFile: SourceFile, fileKey: string, markupResolution
 				pieceRelations.push(...attached.relations);
 			}
 		} else if (sourceKind === "entity") {
-			const shape = entityToCanonicalShape(fullText, declaration.name, fileKey);
+			// A file can declare the same name twice (`const fetchOptions = { … }` at
+			// two places); the codec would otherwise hand the FIRST declaration for
+			// BOTH records and the pair would be compared against its own clone. The
+			// declaration's own 0-based start line pins THIS occurrence (the codec's
+			// `findEntity` line select); same-line duplicate bindings are impossible
+			// in TS, so the line is a unique pin.
+			const shape = entityToCanonicalShape(fullText, declaration.name, fileKey, {
+				lineStart: declaration.lineStart - 1,
+			});
 			if (shape.canonical !== null) {
 				canonical = shape.canonical;
 				pieceRelations.push(...shape.relations);
@@ -369,12 +381,21 @@ const normalizeFile = (sourceFile: SourceFile, fileKey: string, markupResolution
 		});
 	}
 
+	// The `call` relations grouped by the piece they act on, in relation order:
+	// building the chain of one piece was a full scan over ALL relations of the
+	// file (O(pieces × relations)); the grouping is built once and each piece
+	// reads only its own list.
+	const callTargetsByFrom = new Map<string, string[]>();
+	for (const relation of relations) {
+		if (relation.kind !== "call" || relation.subkind === "styles") continue;
+		const list = callTargetsByFrom.get(relation.from);
+		if (list === undefined) callTargetsByFrom.set(relation.from, [relation.target]);
+		else list.push(relation.target);
+	}
 	const localKeys = new Set(pieces.map((piece) => piece.localKey));
 	const withChains: NormalizedPiece[] = pieces.map((piece) => {
 		const targets: string[] = [];
-		for (const relation of relations) {
-			if (relation.from !== piece.localKey || relation.kind !== "call" || relation.subkind === "styles") continue;
-			const target = relation.target;
+		for (const target of callTargetsByFrom.get(piece.localKey) ?? []) {
 			if (target.length === 0 || target === piece.localKey || localKeys.has(target)) continue;
 			if (!targets.includes(target)) targets.push(target);
 		}

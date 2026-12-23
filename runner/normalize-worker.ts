@@ -79,6 +79,11 @@ workerEntry((raw: Json) => {
 
 	const task = raw;
 	const keyMap = new Map(task.fileKeys.map((entry) => [entry.fileId, entry.fileKey]));
+	// The reverse index (key → id) is built once: `fileIdOf` answers one edge of
+	// the whole batch, and scanning `fileKeys` per edge was O(edges × batch).
+	// First occurrence wins, exactly like the scan it replaces.
+	const idMap = new Map<string, number>();
+	for (const entry of task.fileKeys) if (!idMap.has(entry.fileKey)) idMap.set(entry.fileKey, entry.fileId);
 	const pathMap = new Map(task.osPaths.map((entry) => [entry.key, entry.osPath]));
 	const stubs = new Map(task.dtsStubDeps.map((entry) => [entry.key, entry.stubText]));
 	const taps = task.activeTaps.map((spec) => ({ tap: loadTap(spec), config: spec.config }));
@@ -89,10 +94,7 @@ workerEntry((raw: Json) => {
 	const canonicalizer = createPathCanonicalizer(task.rootDir, task.aliasMaps, task.tsconfigs);
 	// A target OUTSIDE the batch has no `file_id` in the worker (no database here), so its
 	// `dstFileId` stays null and the session resolves it when it writes the row (§4.3).
-	const fileIdOf = (key: string): number | null => {
-		for (const entry of task.fileKeys) if (entry.fileKey === key) return entry.fileId;
-		return null;
-	};
+	const fileIdOf = (key: string): number | null => idMap.get(key) ?? null;
 
 	const result: BatchResult = runSinglePassBatch(
 		task.batchFileIds,
