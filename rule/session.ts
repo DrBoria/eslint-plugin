@@ -1400,7 +1400,7 @@ export const getOrRunSession = <TOptions, TConfig>(
 		// nothing — the `Program` visitor reads empty diagnostics and throws nothing.
 		openStores.delete(key);
 		try { db?.close(); } catch { /* the store may have been closed already */ }
-		reportFailure(error);
+		reportFailure(error, { namespace: plugin.namespace });
 		failedSessions.set(key, error instanceof Error ? error : new Error(String(error)));
 		return deadSession();
 	}
