@@ -12,6 +12,26 @@ import { getOrRunSession, registerActiveProduct } from "./session";
 import type { SagaRulePlugin } from "./types";
 
 /**
+ * Registry of the files ESLint hands the rule, per run root (`context.cwd`): every
+ * `Program` visitor adds its `context.filename`. The session reads the accumulated
+ * set through `SagaRunInputs.scan` — the plugin walks no folder and reads no ESLint
+ * config (§1.3 "Ban: no lists in code", §1.4 "Standard ESLint v9 plugin").
+ */
+const runFilesByRoot = new Map<string, Set<string>>();
+
+/** Add the current file to the run's accumulated file set (per root). */
+const addRunFile = (rootDir: string, filename: string): ReadonlySet<string> => {
+	let files = runFilesByRoot.get(rootDir);
+	if (files === undefined) {
+		files = new Set<string>();
+		runFilesByRoot.set(rootDir, files);
+	}
+	files.add(filename);
+
+	return files;
+};
+
+/**
  * Domain-blind factory of the standard ESLint v9 rule (§1.4).
  *
  * The signature — one `plugin` parameter, as in the document; cache path,
@@ -48,11 +68,20 @@ export const createSagaRule = <TOptions, TConfig>(plugin: SagaRulePlugin<TOption
 		return {
 			Program(programNode) {
 				withSagaErrorHandler(plugin.namespace, context, () => {
-					const session = getOrRunSession(context, plugin);
-					const fileKey = session.canonicalizer.toCanonicalKey(context.filename);
-					const items = session.diagnosticsByNamespace.get(plugin.namespace)?.get(fileKey);
-					if (items && items.length > 0) {
-						emitCliDiagnostics(context, programNode, items);
+					const files = addRunFile(context.cwd, context.filename);
+					const session = getOrRunSession(context, plugin, { scan: { root: context.cwd, files } });
+					// Emit every not-yet-reported diagnostic of this namespace on the
+					// current Program. The session filters by reported-token registry, so
+					// items already emitted in a previous Program are absent; a finding
+					// attaches to the location the product names (metaA.fileKey/line/col),
+					// which may belong to a different file than the one being visited.
+					const byNamespace = session.diagnosticsByNamespace.get(plugin.namespace);
+					if (byNamespace) {
+						for (const items of byNamespace.values()) {
+							if (items.length > 0) {
+								emitCliDiagnostics(context, programNode, items);
+							}
+						}
 					}
 				});
 			},

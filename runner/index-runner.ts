@@ -13,6 +13,7 @@
 import { readFileSync } from "node:fs";
 import { Project, ts } from "ts-morph";
 import type { SourceFile, TypeChecker } from "ts-morph";
+import type * as PxTypes from "typescript";
 import type { Lookup } from "@md-code/utils/collection/lookup";
 import { createLookup, setLookup } from "@md-code/utils/collection/lookup";
 import { blake2b64 } from "@md-code/utils/hash/layer-hash";
@@ -21,9 +22,11 @@ import {
 	entityToCanonicalShape,
 	layer1KindOf,
 	namedDeclarationsOf,
+	parseTsSource,
 	primitiveValueOf,
 	tsFunctionToCanonicalIr,
 	tsModuleRelations,
+	tsParser,
 } from "@md-code/utils/normalize/ast";
 import type { NamedDeclaration } from "@md-code/utils/normalize/ast";
 import { styledTemplateToCssDecls, tailwindToCssDecls, tailwindTokensOfTree } from "@md-code/utils/normalize/css";
@@ -138,37 +141,47 @@ const relationKeyOf = (relation: Relation): string =>
  * and Tailwind tokens belong to the piece whose JSX carries the `className`; there are no
  * file-level pseudo pieces.
  */
+/** The parser the NORMALIZERS read with — `@md-code/utils` loads its own typescript
+ * instance from its tree; the nodes of the shared form all belong to it. Every node the
+ * runner hands a codec was parsed with THIS parser (its kind numbers and its `is*`
+ * predicates); a node of a foreign typescript instance (the one ts-morph embeds) never
+ * matches — the numeric SyntaxKind values shift between versions.
+ */
 /** The codec a piece's initializer is read by, decided by the parser's own predicates. */
 const declarationSourceKind = (
-	declaration: ts.Node,
-	initializer: ts.Expression | undefined,
+	declaration: PxTypes.Node,
+	initializer: PxTypes.Expression | undefined,
 ): NormalizedPieceSourceKind => {
-	if (ts.isFunctionLike(declaration)) return "function";
+	const px = tsParser();
+	if (px.isFunctionLike(declaration)) return "function";
 	if (
-		ts.isClassDeclaration(declaration) ||
-		ts.isInterfaceDeclaration(declaration) ||
-		ts.isTypeAliasDeclaration(declaration) ||
-		ts.isEnumDeclaration(declaration)
+		px.isClassDeclaration(declaration) ||
+		px.isInterfaceDeclaration(declaration) ||
+		px.isTypeAliasDeclaration(declaration) ||
+		px.isEnumDeclaration(declaration)
 	) {
 		return "entity";
 	}
 	if (initializer === undefined) return "value";
-	if (ts.isFunctionLike(initializer)) return "function";
-	if (ts.isTaggedTemplateExpression(initializer)) return "styled";
-	if (ts.isObjectLiteralExpression(initializer)) return "entity";
+	if (px.isFunctionLike(initializer)) return "function";
+	if (px.isTaggedTemplateExpression(initializer)) return "styled";
+	if (px.isObjectLiteralExpression(initializer)) return "entity";
 	return "value";
 };
 
 /** Is this node a named declaration piece of its own (the same rule as `namedDeclarationsOf`)? */
-const isNamedPieceNode = (node: ts.Node): boolean =>
-	(ts.isVariableDeclaration(node) || ts.isDeclarationStatement(node)) && node.name !== undefined;
+const isNamedPieceNode = (node: PxTypes.Node): boolean => {
+	const px = tsParser();
+	return (px.isVariableDeclaration(node) || px.isDeclarationStatement(node)) && node.name !== undefined;
+};
 
 /** The first JSX node of THIS piece: nested named declarations are other pieces, not this one's markup. */
-const ownJsxNodeOf = (root: ts.Node): ts.Node | null => {
-	let found: ts.Node | null = null;
-	const visit = (node: ts.Node, isRoot: boolean): void => {
+const ownJsxNodeOf = (root: PxTypes.Node): PxTypes.Node | null => {
+	const px = tsParser();
+	let found: PxTypes.Node | null = null;
+	const visit = (node: PxTypes.Node, isRoot: boolean): void => {
 		if (found !== null) return;
-		if (ts.isJsxElement(node) || ts.isJsxSelfClosingElement(node) || ts.isJsxFragment(node)) {
+		if (px.isJsxElement(node) || px.isJsxSelfClosingElement(node) || px.isJsxFragment(node)) {
 			found = node;
 			return;
 		}
@@ -190,7 +203,7 @@ interface MarkupResolution {
 
 const attachMarkupAndTailwind = (
         base: object,
-        jsxRoot: ts.Node,
+        jsxRoot: PxTypes.Node,
         declaration: NamedDeclaration,
         tagAliases: Lookup<string>,
         fileKey: string,
@@ -198,8 +211,10 @@ const attachMarkupAndTailwind = (
 ): { readonly canonical: unknown; readonly relations: readonly Relation[] } => {
 	const jsxNode = ownJsxNodeOf(jsxRoot);
 	if (jsxNode === null) return { canonical: base, relations: [] };
+	// The text the piece's nodes were parsed from: positions map through it, and the
+	// source text slices read from the SAME text they carry node offsets in.
 	const source = jsxRoot.getSourceFile();
-	const lineOfNode = (node: ts.Node): number => source.getLineAndCharacterOfPosition(node.getStart(source)).line;
+	const lineOfNode = (node: PxTypes.Node): number => source.getLineAndCharacterOfPosition(node.getStart(source)).line;
 	// Lines stay relative to the piece declaration's start, as before; the slice only
 	// owns the piece's own JSX, so its offset within the piece is added back.
         const lineOffset = lineOfNode(jsxNode);
@@ -239,10 +254,10 @@ const attachMarkupAndTailwind = (
 
 /** The layer-2 form of a `value` piece: what the initializer writes (§2.6). */
 const valueCanonicalOf = (
-	node: ts.Node,
-	initializer: ts.Expression | undefined,
+	node: PxTypes.Node,
+	initializer: PxTypes.Expression | undefined,
 	kind: Layer1Kind,
-	compilerSource: ts.SourceFile,
+	compilerSource: PxTypes.SourceFile,
 ): CanonicalValuePiece => {
 	const text = initializer === undefined ? node.getText(compilerSource) : initializer.getText(compilerSource);
 	const primitive = initializer === undefined ? undefined : primitiveValueOf(initializer);
@@ -254,8 +269,13 @@ const valueCanonicalOf = (
 };
 
 const normalizeFile = (sourceFile: SourceFile, fileKey: string, markupResolution: MarkupResolution = {}): NormalizedFile => {
+	// ts-morph's SourceFile is the source of the TEXT only. The shared form reads its
+	// nodes from a tree parsed with the SAME parser the codecs use — `sourceFile.compilerNode`
+	// carries the numeric SyntaxKind of a different typescript instance and no codec
+	// predicate matches it (the kind numbers shift between TS versions).
+	const px = tsParser();
 	const fullText = sourceFile.getFullText();
-	const compilerSource = sourceFile.compilerNode;
+	const compilerSource = parseTsSource(fullText, fileKey);
 	const relations: Relation[] = [...tsModuleRelations(fullText, fileKey)];
 	const seenRelations = new Set<string>(relations.map(relationKeyOf));
 	const pushRelation = (relation: Relation): void => {
@@ -267,8 +287,8 @@ const normalizeFile = (sourceFile: SourceFile, fileKey: string, markupResolution
 
 	const declarations = namedDeclarationsOf(compilerSource);
 	const entries = declarations.map((declaration) => {
-		const node: ts.Node = declaration.node;
-		const initializer = ts.isVariableDeclaration(node) ? node.initializer : undefined;
+		const node: PxTypes.Node = declaration.node;
+		const initializer = px.isVariableDeclaration(node) ? node.initializer : undefined;
 		return {
 			declaration,
 			node,
@@ -281,9 +301,9 @@ const normalizeFile = (sourceFile: SourceFile, fileKey: string, markupResolution
 	const tagAliases: Lookup<string> = createLookup<string>();
 	for (const entry of entries) {
 		if (entry.sourceKind !== "styled") continue;
-		if (entry.initializer === undefined || !ts.isTaggedTemplateExpression(entry.initializer)) continue;
+		if (entry.initializer === undefined || !px.isTaggedTemplateExpression(entry.initializer)) continue;
 		const tag = entry.initializer.tag;
-		if (ts.isPropertyAccessExpression(tag)) {
+		if (px.isPropertyAccessExpression(tag)) {
 			setLookup(tagAliases, entry.declaration.name, tag.name.getText(compilerSource));
 		}
 	}
@@ -327,12 +347,12 @@ const normalizeFile = (sourceFile: SourceFile, fileKey: string, markupResolution
 				pieceRelations.push(...shape.relations);
 			}
 		} else if (sourceKind === "styled") {
-			if (initializer !== undefined && ts.isTaggedTemplateExpression(initializer)) {
+			if (initializer !== undefined && px.isTaggedTemplateExpression(initializer)) {
 				const rawTemplate = initializer.template.getText(compilerSource);
 				const templateText =
 					rawTemplate.startsWith("`") && rawTemplate.endsWith("`") ? rawTemplate.slice(1, -1) : rawTemplate;
 				const tag = initializer.tag;
-				const elementPath = ts.isPropertyAccessExpression(tag)
+				const elementPath = px.isPropertyAccessExpression(tag)
 					? tag.name.getText(compilerSource)
 					: tag.getText(compilerSource);
 				// The template content begins right after the opening backtick: its
@@ -402,7 +422,7 @@ const normalizeFile = (sourceFile: SourceFile, fileKey: string, markupResolution
 		return { ...piece, chain: [piece.localKey, ...targets] };
 	});
 
-	const fileLayer = layer1KindOf(sourceFile.compilerNode);
+	const fileLayer = layer1KindOf(compilerSource);
 	return {
 		fileKey,
 		pieces: withChains,

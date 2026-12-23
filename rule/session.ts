@@ -14,11 +14,9 @@
 // (functions are not cloned across worker_threads, §2.3); the public
 // `createSagaRule` path never needs them — it normalizes in-process.
 
-import { existsSync, readFileSync, statSync } from "node:fs";
-import { createRequire } from "node:module";
-import { dirname, extname, resolve } from "node:path";
+import { readFileSync, statSync } from "node:fs";
+import { resolve } from "node:path";
 
-import { ConfigArray } from "@eslint/config-array";
 import { partitionTopologicalBatches } from "@md-code/utils/algos";
 import { decodeBlobZstd, withDerivedPostings } from "@md-code/utils/csr";
 import type { EdgeCsrView, PostingCsrView } from "@md-code/utils/csr";
@@ -26,7 +24,6 @@ import type { Json } from "@md-code/utils/chain";
 import { blake2b64, hashNormalizeLayers } from "@md-code/utils/hash/layer-hash";
 import type { NormalizeLayerPayload } from "@md-code/utils/hash/layer-hash";
 import { scanImports } from "@md-code/utils/fs/imports";
-import { walk } from "@md-code/utils/fs";
 
 import { createPathCanonicalizer, loadTsconfigs } from "../paths";
 import type { PathCanonicalizer } from "../paths";
@@ -154,10 +151,9 @@ export interface SagaRunInputs {
 	/** SQLite budgets (§2.1): mmap and cache_size. From `memory.budgetMb` (default 512). */
 	readonly budget?: { readonly mmapBytes: number; readonly cacheSizeKib: number };
 	/**
-	 * Cold-run scan scope (§2.3, step 1: "input is dirtyFileIds,
-	 * cold run: all ~30 000"): the repository root and the flat config
-	 * whose standard `files` / `ignores` select the files it lints (§1.3, §1.4).
-	 * Optional: derived from `context.cwd` when absent.
+	 * Explicit file list for probing/tests (§2.3, step 1: "input is dirtyFileIds,
+	 * cold run: all ~30 000"). When absent, the file list comes from the ESLint rule
+	 * context (`context.files`) — the files ESLint itself decided to lint in this run.
 	 */
 	readonly scan?: ScanScope;
 	/** Run pool (§2.3): normalize jobs, match jobs, chunks, numbers. Optional —
@@ -166,19 +162,15 @@ export interface SagaRunInputs {
 }
 
 /**
- * Cold-run scan scope (§1.3 "Ban: no lists in code", §1.4): `root` is the
- * repository root in canonical POSIX form, and `configFile` is the flat config
- * whose standard `files` / global `ignores` are the only file selection the
- * core applies. No list of roots, extensions or ignored folders exists here.
+ * The file set for one run (§1.4): `root` is the canonical POSIX repository root;
+ * `files` — absolute paths ESLint itself handed the rule (through `context.files`).
+ * No config file is read, no folders walked; the selection is ESLint's alone.
  */
 export interface ScanScope {
-	/** Absolute canonical POSIX repository root — the one directory the scan walks. */
+	/** Absolute canonical POSIX repository root. */
 	readonly root: string;
-	/** Absolute path of the flat config on disk, or `null` when none is found. */
-	readonly configFile: string | null;
-	/** Absolute directories joined to the scan — canonical folder options that
-	 * point outside the lint root. Absent — the scan stays on the root alone. */
-	readonly extraRoots?: readonly string[];
+	/** Absolute paths of the files ESLint lints in this run. */
+	readonly files: ReadonlySet<string>;
 }
 
 /** Slice a value as a record (or `null`): read `context.settings` without guessing. */
@@ -197,155 +189,6 @@ const numberSetting = (value: unknown, key: string, defaultValue: number): numbe
 	throw new Error(`context.settings["${key}"] must be a finite number`);
 };
 
-/** Read the config module ESLint loaded; an ESM default export is unwrapped. */
-const loadConfigModule = (configFile: string): unknown => {
-	const load = createRequire(configFile);
-	const loaded: unknown = load(configFile);
-	if (typeof loaded === "object" && loaded !== null && !Array.isArray(loaded) && "default" in loaded) {
-		return (loaded as { readonly default: unknown }).default;
-	}
-
-	return loaded;
-};
-
-/** Flatten a flat-config export (arrays may be nested) into its config objects. */
-const flattenConfig = (value: unknown, out: Record<string, unknown>[]): void => {
-	if (Array.isArray(value)) {
-		for (const item of value) flattenConfig(item, out);
-		return;
-	}
-	const record = asRecord(value);
-	if (record !== null) out.push(record);
-};
-
-/** One config object simplified to what ConfigArray's base schema accepts:
- * `files`, `ignores` and `basePath` — every other key (`plugins`, `rules`,
- * `languageOptions`, …) is dropped entirely so the base schema does not reject it. */
-interface SimplifiedConfig {
-	readonly files?: unknown;
-	readonly ignores?: unknown;
-	readonly basePath?: string;
-}
-
-/**
- * The flat config file parsed by ESLint's own `ConfigArray`
- * (`@eslint/config-array`) — brace globs, nested `files` AND-lists, global
- * ignores and `basePath` semantics are ESLint's, not a copy of them. Only
- * entries with `files` or `ignores` survive, each simplified so the base schema
- * accepts it. `null` when the file cannot be loaded or normalized, so the
- * caller falls back to the extension filter.
- */
-const configArrayOf = (configFile: string): ConfigArray | null => {
-	let loaded: unknown;
-	try {
-		loaded = loadConfigModule(configFile);
-	} catch {
-		return null;
-	}
-	const records: Record<string, unknown>[] = [];
-	flattenConfig(loaded, records);
-	const simplified: SimplifiedConfig[] = [];
-	for (const record of records) {
-		const files = record["files"];
-		const ignores = record["ignores"];
-		if (files === undefined && ignores === undefined) continue;
-		const basePath = record["basePath"];
-		const entry: { files?: unknown; ignores?: unknown; basePath?: string } = {};
-		if (files !== undefined) entry.files = files;
-		if (ignores !== undefined) entry.ignores = ignores;
-		if (typeof basePath === "string") entry.basePath = basePath;
-		simplified.push(entry);
-	}
-	if (simplified.length === 0) return null;
-
-	try {
-		const array = new ConfigArray(simplified, { basePath: dirname(configFile) });
-		// normalizeSync resolves basePath, flatten embedded arrays and executes
-		// config functions; `isDirectoryIgnored` requires a normalized array.
-		array.normalizeSync();
-		return array;
-	} catch {
-		return null;
-	}
-};
-
-/**
- * The files ESLint lints in this run: `scope.root` is walked once, and the
- * selection is ESLint's OWN `ConfigArray` (`@eslint/config-array`) — its
- * `files` globs (including braces), global `ignores` and `basePath` semantics,
- * not a re-implementation (§1.4). When no flat config on disk has `files`
- * patterns, the extension of the file ESLint is visiting is the only filter.
- */
-const lintedFilesOf = (scope: ScanScope, visitedFile: string): readonly string[] => {
-	const array = scope.configFile === null ? null : configArrayOf(scope.configFile);
-	const selected: string[] = [];
-	if (array !== null && array.files.length > 0) {
-		const skipDir = (dir: string): boolean => array.isDirectoryIgnored(dir);
-		for (const file of walk(scope.root, { skipDir })) {
-			if (array.getConfigStatus(file) === "matched") selected.push(file);
-		}
-	} else {
-		const suffix = extname(visitedFile).toLowerCase();
-		for (const file of walk(scope.root)) {
-			if (suffix === "" || file.toLowerCase().endsWith(suffix)) selected.push(file);
-		}
-	}
-
-	// Canonical folder options that point outside the lint root join the scan as
-	// extra roots: their files follow the root's, de-duplicated by absolute path.
-	const extraRoots = scope.extraRoots ?? [];
-	if (extraRoots.length === 0) return selected;
-	const suffix = extname(visitedFile).toLowerCase();
-	const seen = new Set(selected);
-	for (const extraRoot of extraRoots) {
-		for (const file of walk(extraRoot, suffix === "" ? { ignoreDirs: ["node_modules", ".git"] } : { exts: [suffix], ignoreDirs: ["node_modules", ".git"] })) {
-			if (!seen.has(file)) {
-				seen.add(file);
-				selected.push(file);
-			}
-		}
-	}
-
-	return selected;
-};
-
-/** ESLint's default config file names, in the order ESLint itself probes them. */
-const DEFAULT_CONFIG_FILE_NAMES: readonly string[] = [
-	"eslint.config.js",
-	"eslint.config.mjs",
-	"eslint.config.cjs",
-	"eslint.config.ts",
-	"eslint.config.mts",
-	"eslint.config.cts",
-];
-
-/** The flat config ESLint resolves by default: searched upward from `cwd`. */
-const defaultConfigFileOf = (cwd: string): string | null => {
-	let dir = resolve(cwd);
-	for (;;) {
-		for (const name of DEFAULT_CONFIG_FILE_NAMES) {
-			const candidate = resolve(dir, name);
-			if (existsSync(candidate)) return candidate;
-		}
-		const parent = dirname(dir);
-		if (parent === dir) return null;
-		dir = parent;
-	}
-};
-
-/**
- * The cold-run scan scope: the canonical repository root (`context.cwd` through
- * the canonicalizer) and the flat config in that root (§1.3, §1.4). ESLint's
- * rule context exposes no path of the config file it resolved, so the config
- * file is the `eslint.config.*` fallback in the cwd; its `files` / global
- * `ignores` do the selection.
- */
-const scanScopeOf = (rootRealPosix: string, extraRoots: readonly string[] = []): ScanScope => ({
-	root: rootRealPosix,
-	configFile: defaultConfigFileOf(rootRealPosix),
-	extraRoots,
-});
-
 /** Everything the run takes from outside: cache paths, budgets, pool — already resolved. */
 interface ResolvedRunInputs {
 	readonly rootDir: string;
@@ -361,8 +204,6 @@ interface ResolvedRunInputs {
 		readonly matchChunks: readonly Json[];
 		readonly poolOptions: WorkerPoolOptions;
 	};
-	/** The file ESLint is visiting in this call (fallback filter without a flat config). */
-	readonly visitedFile: string;
 }
 
 /**
@@ -438,7 +279,6 @@ const resolveRunInputs = (
 			matchChunks: pool?.matchChunks ?? [],
 			poolOptions,
 		},
-		visitedFile: context.filename,
 	};
 };
 
@@ -524,20 +364,17 @@ const importersOfFiles = (edges: EdgeCsrView, fileIds: readonly number[]): numbe
  * with no row is new (its row is created), a row whose mtime/size/content_hash
  * differs is changed (its row is updated), an equal row is clean. The dirty
  * files' direct importers join the set (L0b). Computed once per root per run.
+ * The candidate set is `scan.files` — the absolute paths ESLint handed the rule;
+ * no folder is walked and no config is read here (§1.3 "Ban: no lists in code").
  */
 const dirtySetOf = (
 	rootDir: string,
 	db: ReturnType<typeof openSqliteStore>,
 	canonicalizer: PathCanonicalizer,
 	scan: ScanScope,
-	visitedFile: string,
 	edges: EdgeCsrView,
 ): DirtySet => {
-	const rootKey = resolve(rootDir);
-	const existing = normalizedRunsByRoot.get(rootKey);
-	if (existing !== undefined) return { fileIds: existing.dirtyFileIds, keyById: existing.dirtyKeyById };
-
-	const keys = lintedFilesOf(scan, visitedFile)
+	const keys = [...scan.files]
 		.map((absPath) => canonicalizer.toCanonicalKey(absPath))
 		.sort((left, right) => left.localeCompare(right));
 	const fileIds: number[] = [];
@@ -607,14 +444,8 @@ const dirtySetOf = (
 		keyById.set(importerId, importer.canonical_key);
 	}
 	fileIds.sort((left, right) => left - right);
-	const result: DirtySet = { fileIds, keyById };
-	normalizedRunsByRoot.set(rootKey, {
-		dirtyFileIds: result.fileIds,
-		dirtyKeyById: result.keyById,
-		namespaces: new Set<string>(),
-	});
 
-	return result;
+	return { fileIds, keyById };
 };
 
 /**
@@ -775,16 +606,14 @@ const activeTapsFor = (
 
 /**
  * The normalization executed in THIS process, per repository root (§2.3 step 2:
- * one parse, four projections). The first session that normalizes the dirty set
- * runs the single pass with ALL active taps and writes every active namespace's
- * records; the remaining sessions of the same run see their namespace in this
- * record and do not parse the same files again. Keyed by the shared L1 hash and
- * the exact file-id set, so any other run — or another dirty set — parses.
+ * one parse, four projections). One root is normalized once per dirty set and L1
+ * hash: the record marks that the files of `fileIdsKey` went through the single
+ * pass with ALL active taps, so a later session of the same run sees its
+ * namespace here and does not parse the same files again. A repeat call with a
+ * smaller dirty set (a new file arrived mid-run) keys on a different
+ * `fileIdsKey` and normalizes only the files the exact set adds.
  */
 interface NormalizedRun {
-	/** The dirty set of this root's run: computed once by the first session, reused by the rest. */
-	readonly dirtyFileIds: readonly number[];
-	readonly dirtyKeyById: ReadonlyMap<number, string>;
 	/** The normalization executed in this process, filled once the shared pass ran. */
 	readonly l1Hash?: bigint;
 	readonly fileIdsKey?: string;
@@ -829,18 +658,31 @@ const activeNormalizePayloads = (
 };
 
 /**
- * Registry of live sessions: key — `(rootDir, namespace)`, value — the run.
- *
- * The session opens on the first `Program` of a run and lives for the whole run (§1.4,
- * step 1: "the open cache in memory"). ESLint gives the rule no end-of-run
- * event, so the close happens via the process hook `process.on("exit")`
- * (the DB and snapshot are closed deterministically). A repeat `Program` of the same
- * run returns the already-opened session and does NOT call `close()`.
+ * Registry of open DB stores: key — `(rootDir, namespace)`, value — the SQLite store.
+ * The store opens on the first `Program` of a run and lives for the whole run (§1.4,
+ * step 1: "the open cache in memory"). ESLint gives the rule no end-of-run event, so
+ * the close happens via the process hook `process.on("exit")` (the DB and snapshot
+ * are closed deterministically). A repeat `Program` reuses the open store; the
+ * pipeline (dirty set, normalize delta, match, judge) runs afresh on every call so
+ * the files ESLint hands later in the run are indexed too (§1.4).
  */
-const openSessions = new Map<string, SagaSession>();
+const openStores = new Map<string, ReturnType<typeof openSqliteStore>>();
 
 /**
- * Registry of failed sessions, keyed exactly like `openSessions`
+ * Registry of the diagnostics each session run already reported, keyed by
+ * `(rootDir, namespace)`: a pair is emitted exactly once — on the `Program` of the
+ * file the pair's second side arrived in. The set holds one token per reported
+ * diagnostic (`fileKey:line:column:messageId`) so a repeat `Program` never re-emits
+ * what the first `Program` already emitted for that file.
+ */
+const reportedDiagnosticsByKey = new Map<string, Set<string>>();
+
+/** The reported-diagnostics token of one item. */
+const diagnosticTokenOf = (item: DiagnosticReportItem): string =>
+	`${item.fileKey}:${item.line}:${item.column}:${item.messageId}`;
+
+/**
+ * Registry of failed sessions, keyed exactly like `openStores`
  * (`(rootDir, namespace)`): a run that threw is remembered as failed for the rest
  * of the process, so the `Program` visitor of every following file returns the
  * dead session instead of re-running the whole session from scratch (observed on
@@ -915,9 +757,11 @@ const writeRunHtmlReport = (
 };
 
 process.on("exit", () => {
-	for (const session of openSessions.values()) {
+	for (const store of openStores.values()) {
 		try {
-			session.close();
+			store.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+			store.exec("PRAGMA quick_check;");
+			store.close();
 		} catch {
 			// Closing on process exit must not crash ESLint; the error is not reported.
 		}
@@ -1065,8 +909,12 @@ const dstFileIdOf = (db: ReturnType<typeof openSqliteStore>, canonicalizer: Path
  *    `run_meta['l1_norm_hash']` + `layer_versions` (L2–L4), atomic snapshot,
  *    checkpoint and quick_check.
  *
- * The open run session lives in the registry until the end of the run; a repeat call
- * for the same `(rootDir, namespace)` returns it without opening and without closing.
+ * The open store lives in the registry until the end of the run; a repeat call for
+ * the same `(rootDir, namespace)` REUSES the store and re-runs the pipeline — the
+ * files ESLint hands later in the run are indexed too, and only NEW dirty files are
+ * normalized (the `normalizedRunsByRoot` record marks what this process already
+ * parsed). Diagnostics are reported once per pair: the session remembers which
+ * tokens it emitted and never repeats them.
  *
  * The signature — two arguments, as in the document (§1.4, the
  * create-saga-rule.ts block): `getOrRunSession(context, plugin)`. Everything that
@@ -1090,14 +938,15 @@ export const getOrRunSession = <TOptions, TConfig>(
 ): SagaSession => {
 	const resolved = resolveRunInputs(context, inputs);
 	const key = sessionKey(resolved.rootDir, plugin.namespace);
-	const existing = openSessions.get(key);
-	if (existing !== undefined) return existing;
 	// A failed session is remembered as failed for the rest of the process: the next
 	// call does NOT re-run the session, it returns a dead session that emits nothing.
 	if (failedSessions.has(key)) return deadSession();
-	let db: ReturnType<typeof openSqliteStore> | undefined;
+	let db = openStores.get(key);
 	try {
-		db = openSqliteStore({ dbPath: resolved.dbPath, mmapBytes: resolved.budget.mmapBytes, cacheSizeKib: resolved.budget.cacheSizeKib });
+		if (db === undefined) {
+			db = openSqliteStore({ dbPath: resolved.dbPath, mmapBytes: resolved.budget.mmapBytes, cacheSizeKib: resolved.budget.cacheSizeKib });
+			openStores.set(key, db);
+		}
 	
 		// ── Step 1. The session opens — the previous run is read ──────────────────
 		const namespaceId = createNamespace(db, plugin.namespace);
@@ -1151,8 +1000,11 @@ export const getOrRunSession = <TOptions, TConfig>(
 		// (§1.3 "Extensions do not work separately": resolution is one function, config — tsconfig).
 		const tsconfigPaths = loadTsconfigs(resolved.rootDir, compiled.tsconfig);
 		const canonicalizer = createPathCanonicalizer(resolved.rootDir, compiled.aliasMaps ?? [], tsconfigPaths);
-		const scan: ScanScope =
-			inputs?.scan !== undefined && typeof inputs.scan.root === "string" ? inputs.scan : scanScopeOf(canonicalizer.rootRealPosix, compiled.scanRoots ?? []);
+		// The file set is ESLint's alone (§1.4): the caller — `create-saga-rule` —
+		// accumulates the files ESLint hands the rule and passes them through
+		// `inputs.scan`; the explicit `inputs.scan` is the probe/test path. No folder
+		// is walked and no config is read here (§1.3 "Ban: no lists in code").
+		const scan: ScanScope = inputs?.scan ?? { root: canonicalizer.rootRealPosix, files: new Set<string>([context.filename]) };
 
 		// The file table is read before the dirty scan: a cold run (no file row yet)
 		// must stay distinguishable after the scan creates the new rows.
@@ -1163,7 +1015,7 @@ export const getOrRunSession = <TOptions, TConfig>(
 		// table — "L0a and L0b — check against the current files"). Every file ESLint
 		// lints is classified against the table; the set is computed once per root per
 		// run and its direct importers join it (L0b). A file not on disk is skipped.
-		const dirtySet = dirtySetOf(resolved.rootDir, db, canonicalizer, scan, resolved.visitedFile, edges);
+		const dirtySet = dirtySetOf(resolved.rootDir, db, canonicalizer, scan, edges);
 		const changedFileIds = dirtySet.fileIds;
 
 		// ── Step 3. It is decided what to recompute ───────────────────────────────
@@ -1299,12 +1151,12 @@ export const getOrRunSession = <TOptions, TConfig>(
 					}
 				});
 				const previousRun = normalizedRunsByRoot.get(resolve(resolved.rootDir));
+				const namespaces = new Set(previousRun?.namespaces ?? []);
+				for (const namespaceName of normalizedNamespaces) namespaces.add(namespaceName);
 				normalizedRunsByRoot.set(resolve(resolved.rootDir), {
-					dirtyFileIds: previousRun?.dirtyFileIds ?? changedFileIds,
-					dirtyKeyById: previousRun?.dirtyKeyById ?? new Map(dirtySet.keyById),
 					l1Hash,
 					fileIdsKey: normalizedFileIdsKey,
-					namespaces: normalizedNamespaces,
+					namespaces,
 				});
 			}
 		}
@@ -1448,9 +1300,20 @@ export const getOrRunSession = <TOptions, TConfig>(
 		const output: SagaOutput = plugin.runSaga(stream);
 
 		// ── Step 6. The result is fixed and goes outward ─────────────────────────
+		// Everything the session judged is carried outward, and a pair is reported
+		// exactly once — the reported-token registry per `(rootDir, namespace)` remembers
+		// what this process already emitted, so a repeat `Program` (another file of the
+		// same run) never repeats a finding. A diagnostic is emitted on the `Program`
+		// whose pass produced it, at the location the product named (`metaA.fileKey`,
+		// `line`, `column`), not the visiting file's own start.
+		const reported = reportedDiagnosticsByKey.get(key) ?? new Set<string>();
+		reportedDiagnosticsByKey.set(key, reported);
 		const diagnosticsByNamespace = new Map<string, Map<string, readonly DiagnosticReportItem[]>>();
 		const perFile = new Map<string, DiagnosticReportItem[]>();
 		for (const item of output.diagnostics) {
+			const token = diagnosticTokenOf(item);
+			if (reported.has(token)) continue;
+			reported.add(token);
 			const bucket = perFile.get(item.fileKey) ?? [];
 			bucket.push(item);
 			perFile.set(item.fileKey, bucket);
@@ -1528,8 +1391,6 @@ export const getOrRunSession = <TOptions, TConfig>(
 			},
 		};
 
-		openSessions.set(key, session);
-
 		return session;
 	} catch (error) {
 		// A failed session is remembered for the rest of the process: the next file
@@ -1537,6 +1398,7 @@ export const getOrRunSession = <TOptions, TConfig>(
 		// once (the handler de-duplicates by text), the store is closed so no resource
 		// leaks, and every following call for this key gets a dead session that emits
 		// nothing — the `Program` visitor reads empty diagnostics and throws nothing.
+		openStores.delete(key);
 		try { db?.close(); } catch { /* the store may have been closed already */ }
 		reportFailure(error);
 		failedSessions.set(key, error instanceof Error ? error : new Error(String(error)));

@@ -269,9 +269,6 @@ export interface SagaRulePlugin<TOptions, TConfig> {
     /** Explicit tsconfig(s) for this consumer: a path or a list of paths, resolved against the root.
      * Absent — the nearest `tsconfig.json` upward is used. */
     readonly tsconfig?: string | readonly string[] | null;
-    /** Absolute directories to add to the scanned scope (canonical folder options
-     * that point outside the lint root). Absent — the scan stays on the root. */
-    readonly scanRoots?: readonly string[];
   };
   readonly runSaga: (stream: SagaStreamContext<TConfig>) => SagaOutput;
   readonly htmlViewModule?: string;

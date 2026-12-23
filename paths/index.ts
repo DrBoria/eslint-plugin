@@ -8,4 +8,4 @@ export type { AliasEntry, PathCanonicalizer } from "./canonical-paths";
 export { createPathCanonicalizer } from "./canonical-paths";
 
 export { loadTsconfigs } from "./tsconfig-loader";
-export { folderLayerOf, folderScanRoots, normalizeFolders } from "./folder-layers";
+export { folderLayerOf, normalizeFolders } from "./folder-layers";

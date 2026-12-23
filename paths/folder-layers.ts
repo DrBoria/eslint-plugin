@@ -35,14 +35,6 @@ export const normalizeFolders = (
 	return normalized;
 };
 
-// Absolute paths of the normalized folder keys that escape the root (`..` or
-// `../…`), resolved against `rootDir`. Inside-root folders contribute nothing —
-// an empty list keeps the scan on the root alone.
-export const folderScanRoots = (rootDir: string, folders: readonly string[]): readonly string[] =>
-	folders
-		.filter((folder) => folder === ".." || folder.startsWith("../"))
-		.map((folder) => path.resolve(rootDir, folder));
-
 export const folderLayerOf = (
 	fileKey: string,
 	folders: readonly string[],

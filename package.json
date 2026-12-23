@@ -1,6 +1,6 @@
 {
   "name": "@md-code/eslint-plugin",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": false,
   "description": "The shared shell of the md-code ESLint rules: one controller, one index pass, one console report, one error handler, and the base config every rule extends.",
   "license": "Apache-2.0",
@@ -39,7 +39,6 @@
     "test": "vitest run --no-file-parallelism"
   },
   "dependencies": {
-    "@eslint/config-array": "^0.21.2",
     "@md-code/utils": "workspace:^",
     "ts-morph": "^24.0.0"
   },
